@@ -161,10 +161,11 @@ export function buildClipVideoGraph(options: VideoGraphOptions): string {
 export function voiceFilterChain(durationSec: number): string {
   return (
     `atrim=0:${durationSec.toFixed(3)},asetpts=N/SR/TB,` +
-    `aresample=48000,highpass=f=85,` +
+    `aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=85,` +
     `equalizer=f=160:t=q:w=1:g=-2,equalizer=f=3000:t=q:w=1.4:g=2,` +
     `loudnorm=I=${VOICE_TARGET_LUFS}:TP=-2:LRA=7,` +
-    `acompressor=threshold=0.35:ratio=2.5:attack=8:release=160:makeup=1.2`
+    `acompressor=threshold=0.35:ratio=2.5:attack=8:release=160:makeup=1.2,` +
+    `aformat=sample_rates=48000:channel_layouts=stereo`
   );
 }
 
@@ -172,10 +173,11 @@ export function musicFilterChain(durationSec: number): string {
   const fadeOutStart = Math.max(0, durationSec - 1.6);
   return (
     `atrim=0:${durationSec.toFixed(3)},asetpts=N/SR/TB,` +
+    `aformat=sample_rates=48000:channel_layouts=stereo,` +
     `loudnorm=I=-24:TP=-6:LRA=6,` +
     `volume=${MUSIC_TARGET_LUFS + 24}dB,` +
     `afade=t=in:st=0:d=1.2,afade=t=out:st=${fadeOutStart.toFixed(3)}:d=1.6,` +
-    `aresample=48000`
+    `aformat=sample_rates=48000:channel_layouts=stereo`
   );
 }
 
@@ -218,17 +220,21 @@ export function buildClipAudioGraph(options: AudioGraphOptions): string {
   }
 
   if (typeof options.impactIndex === 'number') {
-    parts.push(`[${options.impactIndex}:a]volume=0.60,adelay=90:all=1[impact]`);
+    parts.push(
+      `[${options.impactIndex}:a]volume=0.60,adelay=90:all=1,aformat=sample_rates=48000:channel_layouts=stereo[impact]`
+    );
     inputs.push('[impact]');
   }
   if (typeof options.whooshIndex === 'number') {
-    parts.push(`[${options.whooshIndex}:a]volume=0.30,adelay=40:all=1[whoosh]`);
+    parts.push(
+      `[${options.whooshIndex}:a]volume=0.30,adelay=40:all=1,aformat=sample_rates=48000:channel_layouts=stereo[whoosh]`
+    );
     inputs.push('[whoosh]');
   }
 
   parts.push(
     `${inputs.join('')}amix=inputs=${inputs.length}:normalize=0:dropout_transition=0:duration=longest,` +
-      `atrim=0:${duration.toFixed(3)},aresample=48000[mix]`
+      `atrim=0:${duration.toFixed(3)},aformat=sample_rates=48000:channel_layouts=stereo[mix]`
   );
   return parts.join(';');
 }
@@ -240,7 +246,7 @@ export async function measureLufs(filePath: string): Promise<number> {
     '-i',
     filePath,
     '-af',
-    'ebur128=framelog=quiet',
+    'ebur128',
     '-f',
     'null',
     '-',
@@ -251,7 +257,19 @@ export async function measureLufs(filePath: string): Promise<number> {
     child.stderr.on('data', (chunk) => {
       stderr += String(chunk);
     });
-    child.on('close', () => {
+    child.on('error', () => {
+      resolve(-23);
+    });
+    child.on('close', (code) => {
+      if (code !== 0) {
+        resolve(-23);
+        return;
+      }
+      const summaryMatch = stderr.match(/Summary:[\s\S]*?I:\s*(-?\d+(?:\.\d+)?)\s*LUFS/);
+      if (summaryMatch) {
+        resolve(Number(summaryMatch[1]));
+        return;
+      }
       const matches = [...stderr.matchAll(/I:\s*(-?\d+(?:\.\d+)?)\s*LUFS/g)];
       const last = matches[matches.length - 1];
       resolve(last ? Number(last[1]) : -23);
@@ -306,6 +324,8 @@ export async function renderClip(input: RenderClipInput): Promise<RenderClipResu
     'pcm_s16le',
     '-ar',
     '48000',
+    '-ac',
+    '2',
     voicePath,
   ]);
 
@@ -327,6 +347,8 @@ export async function renderClip(input: RenderClipInput): Promise<RenderClipResu
       'pcm_s16le',
       '-ar',
       '48000',
+      '-ac',
+      '2',
       musicPath,
     ]);
   }
@@ -370,6 +392,8 @@ export async function renderClip(input: RenderClipInput): Promise<RenderClipResu
     'pcm_f32le',
     '-ar',
     '48000',
+    '-ac',
+    '2',
     mixPath
   );
   await run(mixArgs);

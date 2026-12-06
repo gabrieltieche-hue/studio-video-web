@@ -8,6 +8,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Type } from '@google/genai';
 import { planFraming, type ClipFramingRequest, type FramingPlan } from '../engine/clipFraming';
 import {
   buildSentences,
@@ -52,6 +53,12 @@ import {
 export const CLIPS_DIR = path.join(STORAGE_DIR, 'clips');
 export const CLIP_JOBS_DIR = path.join(STORAGE_DIR, 'clip-jobs');
 export const CLIP_SOURCES_DIR = path.join(STORAGE_DIR, 'clip-sources');
+export const STORAGE_BIN_DIR = path.join(STORAGE_DIR, 'bin');
+export const MANAGED_YTDLP_PATH = path.join(STORAGE_BIN_DIR, 'yt-dlp');
+export const CLIP_COOKIES_FILE = path.join(CLIP_SOURCES_DIR, 'youtube-cookies.txt');
+
+const YTDLP_RELEASE_URL =
+  'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
 
 const FONTS_DIR = path.join(ROOT_DIR, 'public', 'fonts');
 const MUSIC_DIR = path.join(ROOT_DIR, 'public', 'audio', 'music');
@@ -60,6 +67,7 @@ const SFX_DIR = path.join(ROOT_DIR, 'public', 'audio', 'sfx');
 const ACCENTS = ['#FFC531', '#FF3D7F', '#29E0FF', '#FF7A2F', '#FF4D5E', '#7CFF6B'];
 
 const activeCancelledClipIds = new Set<string>();
+let ytDlpInstallPromise: Promise<string> | null = null;
 
 function ensureDirs() {
   for (const dir of [CLIPS_DIR, CLIP_JOBS_DIR, CLIP_SOURCES_DIR, RENDERS_DIR]) {
@@ -164,7 +172,7 @@ function runCommand(
 export function ytDlpErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   if (/Sign in to confirm|not a bot|cookies/i.test(raw)) {
-    return 'YouTube bloque ce serveur (vérification anti-bot). Ajoute un fichier de cookies via YTDLP_COOKIES_FILE, ou importe la vidéo en fichier avec ses sous-titres VTT.';
+    return 'YouTube bloque ce serveur (vérification anti-bot). Importe tes cookies YouTube (cookies.txt) dans Clipping ou via YTDLP_COOKIES_FILE, ou importe la vidéo en fichier avec ses sous-titres VTT.';
   }
   if (/Private video|Video unavailable|This video is not available/i.test(raw)) {
     return 'Vidéo privée ou indisponible : elle ne peut pas être clippée.';
@@ -175,10 +183,105 @@ export function ytDlpErrorMessage(err: unknown): string {
   return `Lecture de la source impossible : ${raw.replace(/\s+/g, ' ').slice(0, 220)}`;
 }
 
+export interface ClipCookiesStatus {
+  configured: boolean;
+  source: 'env' | 'uploaded' | 'none';
+  count: number;
+  hasYouTubeAuth: boolean;
+  updatedAt?: string;
+}
+
+export function parseAndValidateNetscapeCookies(raw: string): {
+  normalized: string;
+  count: number;
+  hasYouTubeAuth: boolean;
+} {
+  const cleaned = raw.replace(/^\uFEFF/, '').replace(/\r/g, '').trim();
+  if (!cleaned) {
+    throw new Error('Fichier cookies vide.');
+  }
+  if (/^<!doctype html|^<html/i.test(cleaned)) {
+    throw new Error('Le fichier envoyé est du HTML, pas un fichier cookies.txt Netscape.');
+  }
+
+  const lines = cleaned.split('\n');
+  const validRows: string[] = [];
+  let hasYouTubeAuth = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#') && !line.startsWith('#HttpOnly_')) {
+      continue;
+    }
+    const parts = line.split('\t');
+    if (parts.length < 6) continue;
+    const domain = parts[0].replace(/^#HttpOnly_/, '').toLowerCase();
+    if (!domain || !domain.includes('.')) continue;
+    if (domain.includes('youtube.com') || domain.includes('google.com')) {
+      hasYouTubeAuth = true;
+    }
+    validRows.push(line);
+  }
+
+  if (validRows.length === 0) {
+    throw new Error(
+      'Format cookies invalide : aucune entrée Netscape détectée (utilise une extension comme Get cookies.txt LOCALLY).'
+    );
+  }
+
+  const normalized = `# Netscape HTTP Cookie File\n${validRows.join('\n')}\n`;
+  return { normalized, count: validRows.length, hasYouTubeAuth };
+}
+
+export function resolveYtDlpCookiesFile(): string | null {
+  const envCookies = process.env.YTDLP_COOKIES_FILE?.trim();
+  if (envCookies && fs.existsSync(envCookies) && fs.statSync(envCookies).size > 0) {
+    return envCookies;
+  }
+  if (fs.existsSync(CLIP_COOKIES_FILE) && fs.statSync(CLIP_COOKIES_FILE).size > 0) {
+    return CLIP_COOKIES_FILE;
+  }
+  return null;
+}
+
+export function getClipCookiesStatus(): ClipCookiesStatus {
+  const envCookies = process.env.YTDLP_COOKIES_FILE?.trim();
+  const usingEnv = Boolean(envCookies && fs.existsSync(envCookies) && fs.statSync(envCookies).size > 0);
+  const filePath = usingEnv ? envCookies! : fs.existsSync(CLIP_COOKIES_FILE) ? CLIP_COOKIES_FILE : null;
+  if (!filePath) {
+    return { configured: false, source: 'none', count: 0, hasYouTubeAuth: false };
+  }
+  try {
+    const parsed = parseAndValidateNetscapeCookies(fs.readFileSync(filePath, 'utf-8'));
+    return {
+      configured: true,
+      source: usingEnv ? 'env' : 'uploaded',
+      count: parsed.count,
+      hasYouTubeAuth: parsed.hasYouTubeAuth,
+      updatedAt: fs.statSync(filePath).mtime.toISOString(),
+    };
+  } catch {
+    return { configured: false, source: 'none', count: 0, hasYouTubeAuth: false };
+  }
+}
+
+export function saveClipCookies(raw: string): ClipCookiesStatus {
+  ensureDirs();
+  const parsed = parseAndValidateNetscapeCookies(raw);
+  fs.writeFileSync(CLIP_COOKIES_FILE, parsed.normalized, { encoding: 'utf-8', mode: 0o600 });
+  return getClipCookiesStatus();
+}
+
+export function clearClipCookies(): ClipCookiesStatus {
+  fs.rmSync(CLIP_COOKIES_FILE, { force: true });
+  return getClipCookiesStatus();
+}
+
 function ytDlpAuthArgs(): string[] {
   const args: string[] = [];
-  const cookies = process.env.YTDLP_COOKIES_FILE;
-  if (cookies && fs.existsSync(cookies)) args.push('--cookies', cookies);
+  const cookies = resolveYtDlpCookiesFile();
+  if (cookies) args.push('--cookies', cookies);
   const proxy = process.env.YTDLP_PROXY;
   if (proxy) args.push('--proxy', proxy);
   return args;
@@ -190,11 +293,63 @@ export function resolveYtDlp(): string | null {
     '/usr/local/bin/yt-dlp',
     '/usr/bin/yt-dlp',
     path.join(ROOT_DIR, 'vendor', 'yt-dlp'),
+    MANAGED_YTDLP_PATH,
   ].filter((value): value is string => Boolean(value));
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
+    if (fs.existsSync(candidate) && fs.statSync(candidate).size > 1024) {
+      if (candidate === MANAGED_YTDLP_PATH) {
+        try {
+          fs.chmodSync(candidate, 0o755);
+        } catch {
+          // ignore permission errors on read-only fs
+        }
+      }
+      return candidate;
+    }
   }
   return null;
+}
+
+export async function ensureYtDlp(): Promise<string> {
+  const existing = resolveYtDlp();
+  if (existing) return existing;
+
+  if (!ytDlpInstallPromise) {
+    ytDlpInstallPromise = (async () => {
+      fs.mkdirSync(STORAGE_BIN_DIR, { recursive: true });
+      const tmpPath = `${MANAGED_YTDLP_PATH}.tmp-${process.pid}`;
+      try {
+        const response = await fetch(YTDLP_RELEASE_URL, {
+          redirect: 'follow',
+          signal: AbortSignal.timeout(120_000),
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const buf = Buffer.from(await response.arrayBuffer());
+        if (buf.length < 2_000_000) {
+          throw new Error('Binaire yt-dlp téléchargé incomplet.');
+        }
+        const head = buf.subarray(0, 64).toString('utf-8');
+        if (/^<!doctype|^<html/i.test(head.trim())) {
+          throw new Error('Réponse HTML inattendue lors du téléchargement de yt-dlp.');
+        }
+        fs.writeFileSync(tmpPath, buf, { mode: 0o755 });
+        fs.chmodSync(tmpPath, 0o755);
+        fs.renameSync(tmpPath, MANAGED_YTDLP_PATH);
+        await runCommand(MANAGED_YTDLP_PATH, ['--version'], 20_000);
+        return MANAGED_YTDLP_PATH;
+      } catch (err) {
+        fs.rmSync(tmpPath, { force: true });
+        throw new Error(
+          `yt-dlp est absent du serveur et l’installation automatique a échoué (${err instanceof Error ? err.message : 'erreur'}). Ajoute le binaire (Dockerfile) ou définis YTDLP_PATH.`
+        );
+      } finally {
+        ytDlpInstallPromise = null;
+      }
+    })();
+  }
+  return ytDlpInstallPromise;
 }
 
 function assertPublicUrl(rawUrl: string): URL {
@@ -275,17 +430,14 @@ export async function probeClipSource(rawUrl: string): Promise<ClipSourceInfo> {
     };
   }
   assertPublicUrl(rawUrl);
-  const ytDlp = resolveYtDlp();
-  if (!ytDlp) {
-    throw new Error(
-      'yt-dlp est absent du serveur. Ajoute le binaire (Dockerfile) ou définis YTDLP_PATH.'
-    );
-  }
+  const ytDlp = await ensureYtDlp();
   let stdout = '';
   try {
     const result = await runCommand(
       ytDlp,
       [
+        '--js-runtimes',
+        'node',
         '--dump-single-json',
         '--no-warnings',
         '--skip-download',
@@ -299,7 +451,12 @@ export async function probeClipSource(rawUrl: string): Promise<ClipSourceInfo> {
   } catch (err) {
     throw new Error(ytDlpErrorMessage(err));
   }
-  const info = JSON.parse(stdout) as YtDlpInfo;
+  let info: YtDlpInfo;
+  try {
+    info = extractJsonFromModelText<YtDlpInfo>(stdout, {} as YtDlpInfo);
+  } catch {
+    throw new Error('Métadonnées vidéo yt-dlp illisibles pour cette source.');
+  }
   const durationSec = Number(info.duration) || 0;
   if (!durationSec) throw new Error('Durée de la source illisible.');
   return {
@@ -316,13 +473,35 @@ export async function probeClipSource(rawUrl: string): Promise<ClipSourceInfo> {
   };
 }
 
-async function downloadSource(
+export function findLocalSubtitleFile(sourceId: string): string | null {
+  ensureDirs();
+  const candidates = fs
+    .readdirSync(CLIP_SOURCES_DIR)
+    .filter((file) => file.startsWith(`${sourceId}.`) && /\.(vtt|srt)$/i.test(file))
+    .sort((a, b) => {
+      const aFr = a.includes('.fr.') ? -1 : 0;
+      const bFr = b.includes('.fr.') ? -1 : 0;
+      if (aFr !== bFr) return aFr - bFr;
+      return a.endsWith('.vtt') ? -1 : 1;
+    });
+  return candidates.length > 0 ? path.join(CLIP_SOURCES_DIR, candidates[0]) : null;
+}
+
+export async function downloadSource(
   source: ClipSourceInfo,
   onProgress: (label: string) => void
 ): Promise<{ videoPath: string; vttPath: string | null }> {
   ensureDirs();
-  const ytDlp = resolveYtDlp();
-  if (!ytDlp) throw new Error('yt-dlp est absent du serveur.');
+  if (source.isLocal) {
+    const local = resolveLocalSource(source.url);
+    if (!local) throw new Error('Le fichier importé est introuvable sur le serveur.');
+    return {
+      videoPath: local.path,
+      vttPath: findLocalSubtitleFile(local.id),
+    };
+  }
+
+  const ytDlp = await ensureYtDlp();
   const id = (source.id || normalizeSlug(source.title) || `clip-${Date.now()}`).replace(
     /[^a-zA-Z0-9_-]/g,
     ''
@@ -330,34 +509,23 @@ async function downloadSource(
   const videoPath = path.join(CLIP_SOURCES_DIR, `${id}.mp4`);
   const cached = fs.existsSync(videoPath) && fs.statSync(videoPath).size > 1024 * 512;
 
-  if (source.isLocal) {
-    const local = resolveLocalSource(source.url);
-    if (!local) throw new Error('Le fichier importé est introuvable sur le serveur.');
-    const vtt = fs
-      .readdirSync(CLIP_SOURCES_DIR)
-      .filter((file) => file.startsWith(`${local.id}.`) && file.endsWith('.vtt'))
-      .sort((a, b) => (a.includes('.fr.') ? -1 : b.includes('.fr.') ? 1 : 0));
-    return {
-      videoPath: local.path,
-      vttPath: vtt.length > 0 ? path.join(CLIP_SOURCES_DIR, vtt[0]) : null,
-    };
-  }
-
   if (!cached) {
     onProgress('Téléchargement de la source en 1080p…');
     try {
       await runCommand(
         ytDlp,
         [
-        '-f',
-        'bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]/b',
-        '--merge-output-format',
-        'mp4',
-        '--no-playlist',
-        '--write-subs',
-        '--write-auto-subs',
-        '--sub-langs',
-        'fr.*,en.*',
+          '--js-runtimes',
+          'node',
+          '-f',
+          'bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]/b',
+          '--merge-output-format',
+          'mp4',
+          '--no-playlist',
+          '--write-subs',
+          '--write-auto-subs',
+          '--sub-langs',
+          'fr.*,en.*',
           '--sub-format',
           'vtt',
           ...ytDlpAuthArgs(),
@@ -382,13 +550,9 @@ async function downloadSource(
     fs.copyFileSync(fallback, videoPath);
   }
 
-  const vttCandidates = fs
-    .readdirSync(CLIP_SOURCES_DIR)
-    .filter((file) => file.startsWith(`${id}.`) && file.endsWith('.vtt'))
-    .sort((a, b) => (a.includes('.fr.') ? -1 : b.includes('.fr.') ? 1 : 0));
   return {
     videoPath,
-    vttPath: vttCandidates.length > 0 ? path.join(CLIP_SOURCES_DIR, vttCandidates[0]) : null,
+    vttPath: findLocalSubtitleFile(id),
   };
 }
 
@@ -435,7 +599,7 @@ export function dedupeRollingCues(cues: TranscriptCue[]): TranscriptCue[] {
 }
 
 export function parseVtt(content: string): TranscriptCue[] {
-  const blocks = content.replace(/\r/g, '').split(/\n{2,}/);
+  const blocks = content.replace(/^\uFEFF/, '').replace(/\r/g, '').split(/\n{2,}/);
   const cues: TranscriptCue[] = [];
   for (const block of blocks) {
     const lines = block.split('\n').filter((line) => line.trim().length > 0);
@@ -451,6 +615,215 @@ export function parseVtt(content: string): TranscriptCue[] {
     cues.push({ start, end, text });
   }
   return dedupeRollingCues(cues.sort((a, b) => a.start - b.start));
+}
+
+function formatVttTimestamp(sec: number): string {
+  const safe = Math.max(0, sec);
+  const h = Math.floor(safe / 3600)
+    .toString()
+    .padStart(2, '0');
+  const m = Math.floor((safe % 3600) / 60)
+    .toString()
+    .padStart(2, '0');
+  const s = (safe % 60).toFixed(3).padStart(6, '0');
+  return `${h}:${m}:${s}`;
+}
+
+export function cuesToVtt(cues: TranscriptCue[]): string {
+  const body = cues
+    .filter((c) => c.end > c.start && c.text.trim())
+    .map(
+      (c) =>
+        `${formatVttTimestamp(c.start)} --> ${formatVttTimestamp(c.end)}\n${c.text.trim()}`
+    )
+    .join('\n\n');
+  return `WEBVTT\n\n${body}\n`;
+}
+
+interface GeminiCueAnswer {
+  cues?: Array<{ start?: number; end?: number; text?: string }>;
+}
+
+const TRANSCRIPTION_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    cues: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          start: { type: Type.NUMBER },
+          end: { type: Type.NUMBER },
+          text: { type: Type.STRING },
+        },
+        required: ['start', 'end', 'text'],
+      },
+    },
+  },
+  required: ['cues'],
+};
+
+async function transcribeAudioSegment(
+  ai: ReturnType<typeof createGeminiClient>,
+  videoPath: string,
+  startOffset: number,
+  length: number,
+  outDir: string,
+  tag: string,
+  allowSplit = true
+): Promise<TranscriptCue[]> {
+  const mp3Path = path.join(outDir, `transcribe-${tag}.mp3`);
+  try {
+    await runCommand(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-ss',
+        startOffset.toFixed(2),
+        '-t',
+        length.toFixed(2),
+        '-i',
+        videoPath,
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-b:a',
+        '32k',
+        mp3Path,
+      ],
+      300_000
+    );
+    if (!fs.existsSync(mp3Path) || fs.statSync(mp3Path).size < 1024) return [];
+
+    const response = await generateContentWithRetry(ai, {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              inlineData: {
+                mimeType: 'audio/mpeg',
+                data: fs.readFileSync(mp3Path).toString('base64'),
+              },
+            },
+            {
+              text:
+                `Transcris fidèlement la parole de cet extrait audio (durée ${length.toFixed(1)} s) ` +
+                `en segments courts de 2 à 5 secondes. Retourne UNIQUEMENT un JSON valide : ` +
+                `{"cues": [{"start": 0.0, "end": 3.2, "text": "phrase parlée exacte"}]}. ` +
+                `Les temps start et end sont en secondes depuis le début de cet extrait audio (0 à ${length.toFixed(1)}).`,
+            },
+          ],
+        },
+      ],
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: TRANSCRIPTION_RESPONSE_SCHEMA,
+        temperature: 0.1,
+      },
+    });
+
+    const parsed = extractJsonFromModelText<GeminiCueAnswer>(response.text, {});
+    const cues: TranscriptCue[] = [];
+    for (const rawCue of parsed.cues || []) {
+      const s = Number(rawCue.start);
+      const e = Number(rawCue.end);
+      const text = String(rawCue.text || '').replace(/\s+/g, ' ').trim();
+      if (!text || !Number.isFinite(s) || !Number.isFinite(e) || e <= s) continue;
+      cues.push({
+        start: Number((startOffset + Math.max(0, s)).toFixed(3)),
+        end: Number((startOffset + Math.min(length, e)).toFixed(3)),
+        text,
+      });
+    }
+    return cues;
+  } catch (err) {
+    if (allowSplit && length > 45) {
+      const half = length / 2;
+      const left = await transcribeAudioSegment(
+        ai,
+        videoPath,
+        startOffset,
+        half,
+        outDir,
+        `${tag}-a`,
+        false
+      ).catch(() => []);
+      const right = await transcribeAudioSegment(
+        ai,
+        videoPath,
+        startOffset + half,
+        length - half,
+        outDir,
+        `${tag}-b`,
+        false
+      ).catch(() => []);
+      if (left.length > 0 || right.length > 0) {
+        return [...left, ...right];
+      }
+    }
+    throw err;
+  } finally {
+    fs.rmSync(mp3Path, { force: true });
+  }
+}
+
+async function transcribeMissingSubtitles(
+  videoPath: string,
+  durationSec: number,
+  sourceId: string,
+  outDir: string,
+  onProgress?: (label: string) => void
+): Promise<TranscriptCue[]> {
+  if (!isGeminiConfigured()) {
+    throw new Error(
+      'Aucun sous-titre (.vtt/.srt) trouvé pour cette vidéo. Ajoute un fichier VTT/SRT ou configure GEMINI_API_KEY.'
+    );
+  }
+  const ai = createGeminiClient();
+  const chunkSec = 150; // 2m30 chunks -> JSON court, stable et précis
+  const totalChunks = Math.max(1, Math.ceil(durationSec / chunkSec));
+  const collected: TranscriptCue[] = [];
+  let lastError: unknown = null;
+  fs.mkdirSync(outDir, { recursive: true });
+
+  for (let i = 0; i < totalChunks; i += 1) {
+    const startOffset = i * chunkSec;
+    const length = Math.min(chunkSec, Math.max(1, durationSec - startOffset));
+    onProgress?.(`Transcription audio automatique · bloc ${i + 1}/${totalChunks}…`);
+    try {
+      const segmentCues = await transcribeAudioSegment(
+        ai,
+        videoPath,
+        startOffset,
+        length,
+        outDir,
+        `chunk-${i}`
+      );
+      collected.push(...segmentCues);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  if (collected.length === 0 && lastError) {
+    throw lastError instanceof Error ? lastError : new Error('Transcription audio impossible.');
+  }
+
+  const cues = dedupeRollingCues(collected.sort((a, b) => a.start - b.start));
+  if (cues.length > 0 && sourceId) {
+    fs.writeFileSync(
+      path.join(CLIP_SOURCES_DIR, `${sourceId}.fr.vtt`),
+      cuesToVtt(cues),
+      'utf-8'
+    );
+  }
+  return cues;
 }
 
 /* ------------------------------------------------------------------ cadrage */
@@ -806,16 +1179,31 @@ async function runClipPipeline(jobId: string, request: StartClipJobRequest): Pro
     );
 
     update({ step: 'transcribing', currentStepLabel: 'Transcription et timings…' });
-    if (!vttPath) {
-      throw new Error(
-        'Aucun sous-titre exploitable pour cette vidéo. Relance avec une vidéo qui a des sous-titres FR/EN.'
-      );
-    }
-    const cues = parseVtt(fs.readFileSync(vttPath, 'utf-8'));
-    if (cues.length === 0) throw new Error('Les sous-titres téléchargés sont vides.');
-    buildSentences(cues);
     const media = probeVideo(videoPath);
     if (!media.hasAudio) throw new Error('La source n’a aucune piste audio exploitable.');
+
+    const sourceId = (source.id || normalizeSlug(source.title) || jobId).replace(
+      /[^a-zA-Z0-9_-]/g,
+      ''
+    );
+    const jobDir = path.join(CLIPS_DIR, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+
+    let cues: TranscriptCue[] = [];
+    if (vttPath) {
+      cues = parseVtt(fs.readFileSync(vttPath, 'utf-8'));
+    } else {
+      update({ currentStepLabel: 'Transcription audio automatique (sans sous-titres fournis)…' });
+      cues = await transcribeMissingSubtitles(videoPath, media.duration, sourceId, jobDir, (label) =>
+        update({ currentStepLabel: label })
+      );
+    }
+    if (cues.length === 0) {
+      throw new Error(
+        'Aucun sous-titre exploitable détecté. Ajoute un fichier .vtt/.srt ou vérifie la piste vocale.'
+      );
+    }
+    buildSentences(cues);
 
     update({ step: 'planning', currentStepLabel: 'Sélection des passages qui tiennent seuls…' });
     const wantsTikTokRewards = request.wantsTikTokRewards !== false;
@@ -845,8 +1233,6 @@ async function runClipPipeline(jobId: string, request: StartClipJobRequest): Pro
       currentStepLabel: `${items.length} passage(s) sélectionné(s)`,
     });
 
-    const jobDir = path.join(CLIPS_DIR, jobId);
-    fs.mkdirSync(jobDir, { recursive: true });
     const framingDetection = await detectFramingMode(
       videoPath,
       source.durationSec,
@@ -969,7 +1355,7 @@ async function runClipPipeline(jobId: string, request: StartClipJobRequest): Pro
         hook,
         caption: copy.caption,
         hashtags,
-        voiceToMusicDb: Math.abs(rendered.voiceToMusicDb),
+        voiceToMusicDb: rendered.voiceToMusicDb,
       });
 
       update({

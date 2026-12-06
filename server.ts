@@ -246,6 +246,30 @@ async function startServer() {
     }
   });
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Route API introuvable.' });
+  });
+
+  app.use(
+    (
+      err: { status?: number; statusCode?: number; type?: string; message?: string },
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (!req.path.startsWith('/api')) {
+        next(err);
+        return;
+      }
+      const status = err.status || err.statusCode || (err.type === 'entity.too.large' ? 413 : 500);
+      const message =
+        status === 413
+          ? 'Requête trop volumineuse pour le serveur.'
+          : err.message || 'Erreur interne du serveur.';
+      res.status(status).json({ error: message });
+    }
+  );
+
   if (process.env.NODE_ENV !== 'production') {
     const viteReady = createViteServer({
       server: { middlewareMode: true },

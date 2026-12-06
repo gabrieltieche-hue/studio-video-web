@@ -323,6 +323,153 @@ export async function generateContentWithRetry(
   });
 }
 
+function sanitizeLlmJson(input: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  const stack: Array<'{' | '['> = [];
+  let expectKey = false;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        // Vérifie si le guillemet ferme vraiment la chaîne JSON selon le contexte suivant.
+        let j = i + 1;
+        while (j < input.length && /\s/.test(input[j])) j += 1;
+        const next = j < input.length ? input[j] : '';
+        const top = stack[stack.length - 1];
+        const validAfterKey = expectKey && next === ':';
+        const validAfterValue =
+          !expectKey &&
+          (next === ',' ||
+            next === '' ||
+            (top === '{' && next === '}') ||
+            (top === '[' && next === ']'));
+
+        if (validAfterKey || validAfterValue) {
+          out += '"';
+          inString = false;
+        } else {
+          out += '\\"';
+        }
+        continue;
+      }
+      if (ch === '\n') {
+        out += '\\n';
+        continue;
+      }
+      if (ch === '\r') {
+        out += '\\r';
+        continue;
+      }
+      if (ch === '\t') {
+        out += '\\t';
+        continue;
+      }
+      if (ch.charCodeAt(0) < 0x20) {
+        out += ' ';
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '{') {
+      stack.push('{');
+      expectKey = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '[') {
+      stack.push('[');
+      expectKey = false;
+      out += ch;
+      continue;
+    }
+    if (ch === '}' || ch === ']') {
+      stack.pop();
+      expectKey = false;
+      out += ch;
+      continue;
+    }
+    if (ch === ':') {
+      expectKey = false;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      expectKey = stack[stack.length - 1] === '{';
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function recoverTruncatedJson<T>(input: string): T | null {
+  const candidates: Array<{ endIdx: number; openStack: Array<'{' | '['> }> = [];
+  const stack: Array<'{' | '['> = [];
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{' || ch === '[') {
+      stack.push(ch);
+    } else if (ch === '}' || ch === ']') {
+      stack.pop();
+      candidates.push({ endIdx: i + 1, openStack: [...stack] });
+    }
+  }
+
+  const start = Math.max(0, candidates.length - 16);
+  for (let idx = candidates.length - 1; idx >= start; idx -= 1) {
+    const { endIdx, openStack } = candidates[idx];
+    const prefix = input.slice(0, endIdx).replace(/,\s*$/, '');
+    const suffix = [...openStack]
+      .reverse()
+      .map((opener) => (opener === '{' ? '}' : ']'))
+      .join('');
+    try {
+      return JSON.parse(`${prefix}${suffix}`.replace(/,\s*([}\]])/g, '$1')) as T;
+    } catch {
+      // Essaie un point de coupure précédent
+    }
+  }
+  return null;
+}
+
 export function extractJsonFromModelText<T>(rawText: string | undefined | null, fallbackValue: T): T {
   const cleaned = String(rawText || '')
     .trim()
@@ -332,13 +479,31 @@ export function extractJsonFromModelText<T>(rawText: string | undefined | null, 
 
   if (!cleaned) return fallbackValue;
 
-  try {
-    return JSON.parse(cleaned) as T;
-  } catch {
-    const objMatch = cleaned.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
-    if (objMatch) {
-      return JSON.parse(objMatch[1]) as T;
-    }
-    throw new Error('Réponse JSON Gemini invalide ou tronquée.');
+  const firstObj = cleaned.indexOf('{');
+  const firstArr = cleaned.indexOf('[');
+  const startIdx =
+    firstObj === -1 ? firstArr : firstArr === -1 ? firstObj : Math.min(firstObj, firstArr);
+  const jsonSlice = startIdx > 0 ? cleaned.slice(startIdx) : cleaned;
+
+  const attempts = [cleaned, jsonSlice, sanitizeLlmJson(jsonSlice)];
+  const objMatch = cleaned.match(/(\{[\s\S]*\}|\[[\s\S]*\])/);
+  if (objMatch) {
+    attempts.push(objMatch[1], sanitizeLlmJson(objMatch[1]));
   }
+
+  for (const attempt of attempts) {
+    if (!attempt) continue;
+    try {
+      return JSON.parse(attempt) as T;
+    } catch {
+      // Passe à la stratégie suivante
+    }
+  }
+
+  const recovered = recoverTruncatedJson<T>(sanitizeLlmJson(jsonSlice));
+  if (recovered !== null) {
+    return recovered;
+  }
+
+  throw new Error('Réponse JSON Gemini invalide ou tronquée.');
 }

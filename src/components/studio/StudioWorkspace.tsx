@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { audioEngine, normalizeMusicBedId } from '../../engine/audioEngine';
 import { clamp } from '../../engine/math';
+import { uploadFileInChunks } from '../../utils/chunkedUpload';
 import { DEFAULT_PLAYBACK_SPEED, SHORT_DURATION } from '../../data/shortSpec';
 import {
   formatStudioTimecode,
@@ -342,18 +343,13 @@ export const StudioWorkspace: React.FC<StudioWorkspaceProps> = ({
     setUploadingVideo(true);
     setErrorBanner(null);
     try {
-      const res = await fetch('/api/studio/videos/upload', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-File-Name': file.name,
-        },
-        body: file,
+      const data = await uploadFileInChunks<{ video?: { name: string } }>(file, {
+        initUrl: '/api/studio/videos/upload/init',
+        chunkUrl: '/api/studio/videos/upload/chunk',
+        completeUrl: '/api/studio/videos/upload/complete',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Échec import vidéo');
       await onRefreshWorkspace(activeProject?.id);
-      setStatusBanner(`Rush importé : ${data.video.name}`);
+      setStatusBanner(`Rush importé : ${data.video?.name || file.name}`);
       setTimeout(() => setStatusBanner(null), 3000);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Erreur upload vidéo');

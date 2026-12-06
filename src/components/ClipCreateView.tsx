@@ -8,6 +8,7 @@ import {
   Download,
   Film,
   FolderDown,
+  KeyRound,
   Loader2,
   Scissors,
   ShieldCheck,
@@ -18,6 +19,15 @@ import {
   Youtube,
 } from 'lucide-react';
 import type { ClipJobRecord, ClipJobStep, ClipSourceInfo } from '../types/clip';
+import { safeReadJson, uploadFileInChunks } from '../utils/chunkedUpload';
+
+interface ClipCookiesStatus {
+  configured: boolean;
+  source: 'env' | 'uploaded' | 'none';
+  count: number;
+  hasYouTubeAuth: boolean;
+  updatedAt?: string;
+}
 
 interface ClipCreateViewProps {
   onOpenPublish: () => void;
@@ -76,10 +86,19 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
   const [probing, setProbing] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadedId, setUploadedId] = useState<string | null>(null);
   const [uploadNote, setUploadNote] = useState<string | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const subsInputRef = useRef<HTMLInputElement | null>(null);
+  const cookiesInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [cookiesStatus, setCookiesStatus] = useState<ClipCookiesStatus | null>(null);
+  const [cookiesOpen, setCookiesOpen] = useState(false);
+  const [cookiesText, setCookiesText] = useState('');
+  const [cookiesBusy, setCookiesBusy] = useState(false);
+  const [cookiesMsg, setCookiesMsg] = useState<string | null>(null);
+  const [cookiesErr, setCookiesErr] = useState<string | null>(null);
 
   const [count, setCount] = useState(3);
   const [wantsRewards, setWantsRewards] = useState(true);
@@ -89,13 +108,25 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const loadCookiesStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/clip/cookies', { credentials: 'same-origin' });
+      if (!res.ok) return;
+      const data = await safeReadJson<{ cookies?: ClipCookiesStatus }>(res);
+      if (data.cookies) setCookiesStatus(data.cookies);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
 
   const loadJobs = useCallback(async () => {
     try {
       const res = await fetch('/api/clip/jobs', { credentials: 'same-origin' });
       if (!res.ok) return;
-      const data = (await res.json()) as { jobs?: ClipJobRecord[] };
+      const data = await safeReadJson<{ jobs?: ClipJobRecord[] }>(res);
       const list = data.jobs || [];
       setJobs(list);
       setSelectedJobId((previous) => {
@@ -109,7 +140,8 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
 
   useEffect(() => {
     void loadJobs();
-  }, [loadJobs]);
+    void loadCookiesStatus();
+  }, [loadJobs, loadCookiesStatus]);
 
   const hasRunningJob = jobs.some((job) => job.status === 'running');
   useEffect(() => {
@@ -123,6 +155,16 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
     [jobs, selectedJobId]
   );
 
+  const activeLocalId = useMemo(() => {
+    if (uploadedId) return uploadedId;
+    if (source?.isLocal && source.id) return source.id;
+    const trimmed = url.trim();
+    if (trimmed.startsWith('local:')) {
+      return trimmed.slice('local:'.length).replace(/[^a-zA-Z0-9_-]/g, '') || null;
+    }
+    return null;
+  }, [uploadedId, source, url]);
+
   const handleProbe = async () => {
     if (!url.trim()) return;
     setProbing(true);
@@ -135,11 +177,16 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
         credentials: 'same-origin',
         body: JSON.stringify({ url: url.trim() }),
       });
-      const data = (await res.json()) as { source?: ClipSourceInfo; error?: string };
+      const data = await safeReadJson<{ source?: ClipSourceInfo; error?: string }>(res);
       if (!res.ok || !data.source) throw new Error(data.error || 'Source illisible.');
       setSource(data.source);
+      if (data.source.isLocal && data.source.id) {
+        setUploadedId(data.source.id);
+      }
     } catch (err) {
-      setProbeError(err instanceof Error ? err.message : 'Source illisible.');
+      const msg = err instanceof Error ? err.message : 'Source illisible.';
+      setProbeError(msg);
+      if (/cookies|anti-bot/i.test(msg)) setCookiesOpen(true);
     } finally {
       setProbing(false);
     }
@@ -147,39 +194,45 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
 
   const handleVideoUpload = async (file: File) => {
     setUploading(true);
+    setUploadProgress(0);
     setProbeError(null);
     setUploadNote(null);
     try {
-      const res = await fetch(`/api/clip/upload?name=${encodeURIComponent(file.name)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        credentials: 'same-origin',
-        body: file,
-      });
-      const data = (await res.json()) as { source?: ClipSourceInfo; error?: string };
-      if (!res.ok || !data.source) throw new Error(data.error || 'Import impossible.');
+      const data = await uploadFileInChunks<{ source?: ClipSourceInfo }>(
+        file,
+        {
+          initUrl: '/api/clip/upload/init',
+          chunkUrl: '/api/clip/upload/chunk',
+          completeUrl: '/api/clip/upload/complete',
+        },
+        {
+          onProgress: (pct) => setUploadProgress(pct),
+        }
+      );
+      if (!data.source) throw new Error('Import impossible.');
       setSource(data.source);
       setUrl(data.source.url);
       setUploadedId(data.source.id || null);
       setUploadNote(
-        'Fichier importé. Ajoute ses sous-titres VTT pour que la transcription soit exacte.'
+        'Fichier importé. Tu peux ajouter un fichier .vtt/.srt ou laisser la transcription audio automatique.'
       );
     } catch (err) {
       setProbeError(err instanceof Error ? err.message : 'Import impossible.');
     } finally {
       setUploading(false);
+      setUploadProgress(null);
       if (videoInputRef.current) videoInputRef.current.value = '';
     }
   };
 
   const handleSubtitlesUpload = async (file: File) => {
-    if (!uploadedId) return;
+    if (!activeLocalId) return;
     setUploading(true);
     setProbeError(null);
     try {
       const text = await file.text();
       const res = await fetch(
-        `/api/clip/upload-subtitles?video=${encodeURIComponent(uploadedId)}`,
+        `/api/clip/upload-subtitles?video=${encodeURIComponent(activeLocalId)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'text/vtt' },
@@ -187,7 +240,7 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
           body: text,
         }
       );
-      const data = (await res.json()) as { error?: string };
+      const data = await safeReadJson<{ error?: string }>(res);
       if (!res.ok) throw new Error(data.error || 'Sous-titres refusés.');
       setUploadNote('Sous-titres liés : la transcription utilisera ces timings.');
     } catch (err) {
@@ -195,6 +248,56 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
     } finally {
       setUploading(false);
       if (subsInputRef.current) subsInputRef.current.value = '';
+    }
+  };
+
+  const handleSaveCookies = async (rawContent: string) => {
+    if (!rawContent.trim()) return;
+    setCookiesBusy(true);
+    setCookiesErr(null);
+    setCookiesMsg(null);
+    try {
+      const res = await fetch('/api/clip/cookies', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ content: rawContent }),
+      });
+      const data = await safeReadJson<{ cookies?: ClipCookiesStatus; error?: string }>(res);
+      if (!res.ok || !data.cookies) {
+        throw new Error(data.error || 'Import cookies impossible.');
+      }
+      setCookiesStatus(data.cookies);
+      setCookiesText('');
+      setCookiesMsg(
+        data.cookies.hasYouTubeAuth
+          ? `${data.cookies.count} cookies YouTube enregistrés sur le serveur.`
+          : `${data.cookies.count} cookies enregistrés (aucun domaine YouTube détecté).`
+      );
+    } catch (err) {
+      setCookiesErr(err instanceof Error ? err.message : 'Cookies invalides.');
+    } finally {
+      setCookiesBusy(false);
+      if (cookiesInputRef.current) cookiesInputRef.current.value = '';
+    }
+  };
+
+  const handleClearCookies = async () => {
+    setCookiesBusy(true);
+    setCookiesErr(null);
+    setCookiesMsg(null);
+    try {
+      const res = await fetch('/api/clip/cookies', {
+        method: 'DELETE',
+        credentials: 'same-origin',
+      });
+      const data = await safeReadJson<{ cookies?: ClipCookiesStatus }>(res);
+      if (data.cookies) setCookiesStatus(data.cookies);
+      setCookiesMsg('Cookies YouTube effacés.');
+    } catch {
+      setCookiesErr('Impossible de supprimer les cookies.');
+    } finally {
+      setCookiesBusy(false);
     }
   };
 
@@ -214,7 +317,7 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
           framingMode,
         }),
       });
-      const data = (await res.json()) as { job?: ClipJobRecord; error?: string };
+      const data = await safeReadJson<{ job?: ClipJobRecord; error?: string }>(res);
       if (!res.ok || !data.job) throw new Error(data.error || 'Démarrage impossible.');
       setSelectedJobId(data.job.id);
       await loadJobs();
@@ -225,14 +328,41 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
     }
   };
 
+  const handleCancel = async (jobId: string) => {
+    setCancellingId(jobId);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/clip/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: 'POST',
+        credentials: 'same-origin',
+      });
+      if (!res.ok) {
+        const data = await safeReadJson<{ error?: string }>(res).catch(() => ({ error: undefined }));
+        throw new Error(data.error || 'Annulation impossible.');
+      }
+      await loadJobs();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Annulation impossible.');
+    } finally {
+      setCancellingId(null);
+    }
+  };
+
   const handleDelete = async (jobId: string) => {
     setDeletingId(jobId);
+    setErrorMsg(null);
     try {
-      await fetch(`/api/clip/jobs/${jobId}`, {
+      const res = await fetch(`/api/clip/jobs/${encodeURIComponent(jobId)}`, {
         method: 'DELETE',
         credentials: 'same-origin',
       });
+      if (!res.ok) {
+        const data = await safeReadJson<{ error?: string }>(res).catch(() => ({ error: undefined }));
+        throw new Error(data.error || 'Suppression impossible.');
+      }
       await loadJobs();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Suppression impossible.');
     } finally {
       setDeletingId(null);
     }
@@ -273,7 +403,7 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
             <div className="flex gap-2">
               <input
                 id="clip-url"
-                type="url"
+                type="text"
                 value={url}
                 onChange={(event) => setUrl(event.target.value)}
                 placeholder="https://youtu.be/…"
@@ -315,6 +445,18 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
                   if (file) void handleSubtitlesUpload(file);
                 }}
               />
+              <input
+                ref={cookiesInputRef}
+                type="file"
+                accept=".txt,text/plain"
+                className="hidden"
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  if (file) {
+                    void file.text().then((raw) => handleSaveCookies(raw));
+                  }
+                }}
+              />
               <button
                 type="button"
                 onClick={() => videoInputRef.current?.click()}
@@ -326,22 +468,96 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
                 ) : (
                   <FolderDown className="w-3 h-3" aria-hidden="true" />
                 )}
-                Importer un fichier
+                {uploading && uploadProgress !== null
+                  ? `Import ${uploadProgress} %`
+                  : 'Importer un fichier'}
               </button>
-              {uploadedId && (
+              {activeLocalId && (
                 <button
                   type="button"
                   onClick={() => subsInputRef.current?.click()}
                   disabled={uploading}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#E3DED3] bg-white text-[10px] font-bold text-[#14161B] disabled:opacity-40 cursor-pointer"
                 >
-                  Ajouter les sous-titres VTT
+                  Ajouter sous-titres (.vtt/.srt)
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => setCookiesOpen((prev) => !prev)}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10px] font-bold cursor-pointer ${
+                  cookiesStatus?.configured
+                    ? 'border-[#059669]/40 bg-[#059669]/10 text-[#047857]'
+                    : 'border-[#E3DED3] bg-white text-[#5C5F68] hover:text-[#14161B]'
+                }`}
+              >
+                <KeyRound className="w-3 h-3" aria-hidden="true" />
+                {cookiesStatus?.configured
+                  ? `Cookies YouTube (${cookiesStatus.count})`
+                  : 'Cookies YouTube'}
+              </button>
             </div>
             <p className="mt-1 text-[10px] text-[#8A8D95]">
-              YouTube bloque le serveur ? Importe la vidéo (MP4/MOV/MKV/WebM) et son fichier VTT.
+              YouTube bloque le serveur ? Importe tes cookies YouTube ou la vidéo (MP4/MOV/MKV/WebM) et son fichier VTT/SRT.
             </p>
+
+            {cookiesOpen && (
+              <div className="mt-2.5 rounded-xl border border-[#E3DED3] bg-white p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-[#14161B]">
+                    Cookies YouTube (contournement anti-bot serveur)
+                  </span>
+                  {cookiesStatus?.configured && cookiesStatus.source === 'uploaded' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleClearCookies()}
+                      disabled={cookiesBusy}
+                      className="text-[10px] font-bold text-[#DC2626] hover:underline cursor-pointer"
+                    >
+                      Effacer
+                    </button>
+                  )}
+                </div>
+                <p className="text-[10px] text-[#5C5F68] leading-snug">
+                  Exporte tes cookies au format Netscape depuis youtube.com (extension « Get cookies.txt LOCALLY »), puis importe le fichier .txt ou colle le contenu ci-dessous.
+                </p>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => cookiesInputRef.current?.click()}
+                    disabled={cookiesBusy}
+                    className="px-2.5 py-1 rounded-lg bg-[#14161B] text-white text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Charger cookies.txt
+                  </button>
+                  {cookiesStatus?.configured && (
+                    <span className="text-[10px] font-semibold text-[#047857]">
+                      Actif ({cookiesStatus.count} entrées ·{' '}
+                      {cookiesStatus.source === 'env' ? 'variable serveur' : 'fichier importé'})
+                    </span>
+                  )}
+                </div>
+                <textarea
+                  rows={3}
+                  value={cookiesText}
+                  onChange={(event) => setCookiesText(event.target.value)}
+                  placeholder="# Netscape HTTP Cookie File&#10;.youtube.com	TRUE	/	TRUE	..."
+                  className="w-full rounded-lg border border-[#E3DED3] bg-[#FCFBF8] p-2 font-mono text-[10px] text-[#14161B] focus:outline-none focus:border-[#258EFF]"
+                />
+                {cookiesText.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveCookies(cookiesText)}
+                    disabled={cookiesBusy}
+                    className="px-3 py-1 rounded-lg bg-[#258EFF] text-white text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Enregistrer les cookies collés
+                  </button>
+                )}
+                {cookiesMsg && <p className="text-[10px] font-semibold text-[#047857]">{cookiesMsg}</p>}
+                {cookiesErr && <p className="text-[10px] font-semibold text-[#B91C1C]">{cookiesErr}</p>}
+              </div>
+            )}
 
             {uploadNote && (
               <p className="mt-2 text-[11px] text-[#047857]">{uploadNote}</p>
@@ -544,9 +760,9 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
 
                   {job.warnings.length > 0 && (
                     <ul className="mt-2 flex flex-col gap-1">
-                      {job.warnings.map((warning) => (
+                      {job.warnings.map((warning, idx) => (
                         <li
-                          key={warning}
+                          key={`${job.id}-warn-${idx}`}
                           className="text-[11px] text-[#B45309] flex items-start gap-1.5"
                         >
                           <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" aria-hidden="true" />
@@ -663,20 +879,33 @@ export const ClipCreateView: React.FC<ClipCreateViewProps> = ({
                     </div>
                   )}
 
-                  <div className="mt-2 flex items-center justify-between">
+                  <div className="mt-2 flex items-center justify-between gap-2">
                     <span className="text-[10px] text-[#8A8D95]">
                       {job.completedCount}/{job.totalCount || '?'} prêt(s) ·{' '}
                       {new Date(job.createdAt).toLocaleString('fr-FR')}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => void handleDelete(job.id)}
-                      disabled={job.status === 'running' || deletingId === job.id}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold text-[#8A8D95] hover:text-[#B91C1C] disabled:opacity-40 cursor-pointer"
-                    >
-                      <Trash2 className="w-3 h-3" aria-hidden="true" />
-                      Supprimer
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      {job.status === 'running' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCancel(job.id)}
+                          disabled={cancellingId === job.id}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold text-[#B45309] hover:bg-[#D97706]/10 disabled:opacity-40 cursor-pointer"
+                        >
+                          <XCircle className="w-3 h-3" aria-hidden="true" />
+                          Annuler
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleDelete(job.id)}
+                        disabled={job.status === 'running' || deletingId === job.id}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold text-[#8A8D95] hover:text-[#B91C1C] disabled:opacity-40 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" aria-hidden="true" />
+                        Supprimer
+                      </button>
+                    </div>
                   </div>
                 </article>
               );

@@ -406,11 +406,22 @@ export const MotionEditorModal: React.FC<MotionEditorModalProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    if (initialComponentId && project.motionComponents?.[initialComponentId]) {
-      setSelectedId(initialComponentId);
-      setCode(project.motionComponents[initialComponentId].code);
+    if (!isOpen) return;
+    const nextComp =
+      (initialComponentId && project.motionComponents?.[initialComponentId]) ||
+      Object.values(project.motionComponents || {})[0] ||
+      null;
+    if (nextComp) {
+      setSelectedId(nextComp.id);
+      setCode(nextComp.code);
+    } else {
+      setSelectedId('comp-custom');
+      setCode(
+        `window.setT = function(t) {\n  const badge = document.getElementById('stat-badge');\n  if (badge) badge.innerText = Math.round(t * 100) + ' %';\n};`
+      );
     }
-  }, [initialComponentId, project.motionComponents]);
+    setStatusMsg(null);
+  }, [isOpen, project.id, initialComponentId, project.motionComponents]);
 
   if (!isOpen) return null;
 

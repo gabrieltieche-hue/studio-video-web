@@ -5,6 +5,7 @@ import {
   DEFAULT_GEMINI_MODEL,
   FALLBACK_GEMINI_MODEL,
   adaptConfigForModel,
+  extractJsonFromModelText,
   formatGeminiErrorMessage,
   generateContentWithRetry,
   isNonRetryableGeminiError,
@@ -147,4 +148,37 @@ test('adaptConfigForModel removes thinkingConfig only for fallback flash-lite mo
   };
   assert.equal(adaptConfigForModel(cfg, DEFAULT_GEMINI_MODEL)?.thinkingConfig?.thinkingLevel, ThinkingLevel.LOW);
   assert.equal(adaptConfigForModel(cfg, FALLBACK_GEMINI_MODEL)?.thinkingConfig, undefined);
+});
+
+test('extractJsonFromModelText repairs unescaped internal quotes, raw newlines, and trailing commas', () => {
+  const raw = [
+    '```json',
+    '{',
+    '  "cues": [',
+    '    {"start": 0.0, "end": 2.5, "text": "Il a dit "bonjour" à tout le monde\net il est parti"},',
+    '  ],',
+    '}',
+    '```',
+  ].join('\n');
+
+  const parsed = extractJsonFromModelText<{ cues: Array<{ start: number; end: number; text: string }> }>(
+    raw,
+    { cues: [] }
+  );
+  assert.equal(parsed.cues.length, 1);
+  assert.match(parsed.cues[0].text, /bonjour/);
+  assert.match(parsed.cues[0].text, /\n/);
+});
+
+test('extractJsonFromModelText recovers completed items from truncated JSON responses', () => {
+  const truncated =
+    '{"cues":[{"start":0.0,"end":2.0,"text":"Premier segment"},{"start":2.1,"end":4.5,"text":"Deuxième segment"},{"start":4.6,"end":6.0,"text":"Troisième segment coupé en plein mil';
+
+  const parsed = extractJsonFromModelText<{ cues: Array<{ start: number; end: number; text: string }> }>(
+    truncated,
+    { cues: [] }
+  );
+  assert.equal(parsed.cues.length, 2);
+  assert.equal(parsed.cues[0].text, 'Premier segment');
+  assert.equal(parsed.cues[1].text, 'Deuxième segment');
 });

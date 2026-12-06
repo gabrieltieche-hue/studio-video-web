@@ -4,6 +4,7 @@ import path from 'node:path';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { Type } from '@google/genai';
 import {
   ROOT_DIR,
   TAKES_DIR,
@@ -15,6 +16,12 @@ import {
   SFX_DIR,
   saveProject,
 } from './storageManager';
+import {
+  createGeminiClient,
+  extractJsonFromModelText,
+  generateContentWithRetry,
+  isGeminiConfigured,
+} from './geminiClient';
 import type { ShortProject, SourceVideo, WhisperWord } from '../types/studio';
 
 export interface RenderJob {
@@ -188,6 +195,47 @@ export function saveUploadedVideo(filename: string, dataBase64OrBuffer: string |
   }
 
   fs.writeFileSync(targetPath, raw, { flag: 'wx' });
+  try {
+    const info = probeVideo(targetPath);
+    const thumbName = `${path.parse(cleanName).name}.jpg`;
+    const thumbPath = path.join(TAKES_DIR, thumbName);
+    const hasThumb = extractThumbnail(targetPath, thumbPath, Math.min(1, info.duration / 3));
+    return {
+      id: `take-${path.parse(cleanName).name}`,
+      name: cleanName,
+      duration: info.duration,
+      resolution: info.resolution,
+      sizeMb: info.sizeMb,
+      recordedAt: new Date().toISOString().split('T')[0],
+      url: `/takes/${encodeURIComponent(cleanName)}`,
+      thumbnailUrl: hasThumb ? `/takes/${encodeURIComponent(thumbName)}` : '',
+      path: targetPath,
+    };
+  } catch (error) {
+    fs.rmSync(targetPath, { force: true });
+    throw error;
+  }
+}
+
+export function finalizeUploadedVideoFile(filename: string, tempPartPath: string): SourceVideo {
+  fs.mkdirSync(TAKES_DIR, { recursive: true });
+  const baseClean = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 160);
+  if (!baseClean || !/\.(mp4|mov|webm)$/i.test(baseClean)) {
+    throw new Error('Extension invalide. Formats acceptés : MP4, MOV et WebM.');
+  }
+  const parsed = path.parse(baseClean);
+  let cleanName = baseClean;
+  let targetPath = path.join(TAKES_DIR, cleanName);
+  if (fs.existsSync(targetPath)) {
+    cleanName = `${parsed.name}-${Date.now()}${parsed.ext}`;
+    targetPath = path.join(TAKES_DIR, cleanName);
+  }
+  const stat = fs.statSync(tempPartPath);
+  const maxBytes = Number(process.env.MAX_VIDEO_UPLOAD_BYTES) || 500 * 1024 * 1024;
+  if (!stat.size || stat.size > maxBytes) {
+    throw new Error(`Fichier vide ou trop volumineux (limite ${Math.round(maxBytes / 1024 / 1024)} Mo).`);
+  }
+  fs.renameSync(tempPartPath, targetPath);
   try {
     const info = probeVideo(targetPath);
     const thumbName = `${path.parse(cleanName).name}.jpg`;
@@ -540,55 +588,165 @@ export async function extractAudioAndTranscribe(
 
   const whisperCli = process.env.WHISPER_CLI_PATH || 'whisper-cli';
   const modelPath = process.env.WHISPER_MODEL_PATH;
-  if (!modelPath || !fs.existsSync(modelPath)) {
-    throw new Error('Modèle Whisper absent. Configurez WHISPER_MODEL_PATH avec un modèle whisper.cpp valide.');
-  }
-
-  let rawOutput = '';
-  try {
-    rawOutput = execFileSync(whisperCli, ['-m', modelPath, '-f', wavPath, '-l', language, '-ml', '1', '-np'], {
-      encoding: 'utf-8',
-      timeout: 60 * 60 * 1000,
-      maxBuffer: 64 * 1024 * 1024,
-    });
-  } catch (error: unknown) {
-    const errObj = error as { stderr?: unknown; message?: string };
-    const detail = String(errObj?.stderr || errObj?.message || 'erreur inconnue').slice(-1600);
-    throw new Error(`whisper.cpp a échoué: ${detail}`);
-  }
-
-  const toSeconds = (stamp: string) => {
-    const match = stamp.match(/^(\d+):(\d{2}):(\d{2})\.(\d{3})$/);
-    if (!match) return NaN;
-    return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]) + Number(match[4]) / 1000;
-  };
-
   const words: WhisperWord[] = [];
-  const timestampPattern = /^\s*\[(\d+:\d{2}:\d{2}\.\d{3})\s*-->\s*(\d+:\d{2}:\d{2}\.\d{3})\]\s*(.*?)\s*$/;
-  for (const line of rawOutput.split(/\r?\n/)) {
-    const match = line.match(timestampPattern);
-    if (!match || !match[3]) continue;
-    const start = toSeconds(match[1]);
-    const end = toSeconds(match[2]);
-    const token = match[3].trim();
-    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
-    if (/^[,.;:!?…’'"\])}]+$/.test(token) && words.length > 0) {
-      words[words.length - 1].word += token;
-      words[words.length - 1].end = end;
-    } else {
-      words.push({
-        id: `w-${words.length + 1}`,
-        word: token,
-        start: Number(start.toFixed(3)),
-        end: Number(end.toFixed(3)),
-        confidence: 0,
+
+  if (modelPath && fs.existsSync(modelPath)) {
+    let rawOutput = '';
+    try {
+      rawOutput = execFileSync(whisperCli, ['-m', modelPath, '-f', wavPath, '-l', language, '-ml', '1', '-np'], {
+        encoding: 'utf-8',
+        timeout: 60 * 60 * 1000,
+        maxBuffer: 64 * 1024 * 1024,
       });
+    } catch (error: unknown) {
+      const errObj = error as { stderr?: unknown; message?: string };
+      const detail = String(errObj?.stderr || errObj?.message || 'erreur inconnue').slice(-1600);
+      throw new Error(`whisper.cpp a échoué: ${detail}`);
     }
+
+    const toSeconds = (stamp: string) => {
+      const match = stamp.match(/^(\d+):(\d{2}):(\d{2})\.(\d{3})$/);
+      if (!match) return NaN;
+      return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]) + Number(match[4]) / 1000;
+    };
+
+    const timestampPattern = /^\s*\[(\d+:\d{2}:\d{2}\.\d{3})\s*-->\s*(\d+:\d{2}:\d{2}\.\d{3})\]\s*(.*?)\s*$/;
+    for (const line of rawOutput.split(/\r?\n/)) {
+      const match = line.match(timestampPattern);
+      if (!match || !match[3]) continue;
+      const start = toSeconds(match[1]);
+      const end = toSeconds(match[2]);
+      const token = match[3].trim();
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+      if (/^[,.;:!?…’'"\])}]+$/.test(token) && words.length > 0) {
+        words[words.length - 1].word += token;
+        words[words.length - 1].end = end;
+      } else {
+        words.push({
+          id: `w-${words.length + 1}`,
+          word: token,
+          start: Number(start.toFixed(3)),
+          end: Number(end.toFixed(3)),
+          confidence: 0,
+        });
+      }
+    }
+  } else if (isGeminiConfigured()) {
+    const ai = createGeminiClient();
+    const chunkSec = 150;
+    const totalChunks = Math.max(1, Math.ceil((source.duration || chunkSec) / chunkSec));
+    const cueSchema = {
+      type: Type.OBJECT,
+      properties: {
+        cues: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              start: { type: Type.NUMBER },
+              end: { type: Type.NUMBER },
+              text: { type: Type.STRING },
+            },
+            required: ['start', 'end', 'text'],
+          },
+        },
+      },
+      required: ['cues'],
+    };
+
+    for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx += 1) {
+      const startOffset = chunkIdx * chunkSec;
+      const segDuration = Math.min(
+        chunkSec,
+        Math.max(1, (source.duration || chunkSec) - startOffset)
+      );
+      const mp3Path = path.join(projectDir, `audio-transcribe-${chunkIdx}.mp3`);
+      try {
+        execFileSync(
+          'ffmpeg',
+          [
+            '-y',
+            '-ss',
+            startOffset.toFixed(2),
+            '-t',
+            segDuration.toFixed(2),
+            '-i',
+            wavPath,
+            '-ac',
+            '1',
+            '-ar',
+            '16000',
+            '-b:a',
+            '32k',
+            mp3Path,
+          ],
+          { stdio: 'pipe', timeout: 5 * 60 * 1000 }
+        );
+        if (!fs.existsSync(mp3Path) || fs.statSync(mp3Path).size < 1024) continue;
+        const response = await generateContentWithRetry(ai, {
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: 'audio/mpeg',
+                    data: fs.readFileSync(mp3Path).toString('base64'),
+                  },
+                },
+                {
+                  text:
+                    `Transcris fidèlement la parole en langue "${language}" (durée ${segDuration.toFixed(1)} s) ` +
+                    `en segments courts horodatés. Retourne UNIQUEMENT un JSON valide : ` +
+                    `{"cues": [{"start": 0.0, "end": 2.4, "text": "mots exacts"}]}. ` +
+                    `Les temps start et end sont en secondes depuis le début de cet extrait audio (0 à ${segDuration.toFixed(1)}).`,
+                },
+              ],
+            },
+          ],
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: cueSchema,
+            temperature: 0.1,
+          },
+        });
+        const parsed = extractJsonFromModelText<{
+          cues?: Array<{ start?: number; end?: number; text?: string }>;
+        }>(response.text, {});
+        for (const cue of parsed.cues || []) {
+          const s = Number(cue.start);
+          const e = Number(cue.end);
+          const tokens = String(cue.text || '')
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean);
+          if (!tokens.length || !Number.isFinite(s) || !Number.isFinite(e) || e <= s) continue;
+          const absStart = startOffset + Math.max(0, s);
+          const absEnd = startOffset + Math.min(segDuration, e);
+          const step = (absEnd - absStart) / tokens.length;
+          tokens.forEach((tok, idx) => {
+            const wStart = absStart + idx * step;
+            const wEnd = idx === tokens.length - 1 ? absEnd : absStart + (idx + 1) * step;
+            words.push({
+              id: `w-${words.length + 1}`,
+              word: tok,
+              start: Number(Math.max(0, wStart).toFixed(3)),
+              end: Number(Math.max(wStart + 0.04, wEnd).toFixed(3)),
+              confidence: 0.85,
+            });
+          });
+        }
+      } finally {
+        fs.rmSync(mp3Path, { force: true });
+      }
+    }
+  } else {
+    throw new Error('Modèle Whisper absent. Configurez WHISPER_MODEL_PATH avec un modèle whisper.cpp valide.');
   }
 
   if (words.length === 0) {
     throw new Error(
-      'whisper.cpp a terminé mais aucun segment horodaté n’a été reconnu. Aucune transcription fictive n’a été créée.'
+      'La transcription a terminé mais aucun segment horodaté n’a été reconnu. Aucune transcription fictive n’a été créée.'
     );
   }
 

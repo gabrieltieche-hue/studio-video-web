@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { planFraming } from '../engine/clipFraming';
 import {
@@ -7,6 +11,7 @@ import {
   buildScrimBoxes,
   escapeFilterPath,
   gainToTarget,
+  measureLufs,
   musicFilterChain,
   voiceFilterChain,
 } from './clipRenderer';
@@ -94,4 +99,52 @@ test('le gain final vise -14,2 LUFS et reste borné', () => {
 test('les chemins de filtres sont échappés', () => {
   assert.equal(escapeFilterPath('/tmp/a:b/subs.ass'), '/tmp/a\\:b/subs.ass');
   assert.equal(escapeFilterPath("/tmp/it's/subs.ass"), "/tmp/it\\'s/subs.ass");
+});
+
+test('ffmpeg exécute voiceFilterChain, musicFilterChain et buildClipAudioGraph sans erreur de layout', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clip-audio-test-'));
+  try {
+    const srcMono = path.join(tmpDir, 'mono.m4a');
+    const voiceWav = path.join(tmpDir, 'voice.wav');
+    const musicWav = path.join(tmpDir, 'music.wav');
+    const mixWav = path.join(tmpDir, 'mix.wav');
+
+    execFileSync(
+      'ffmpeg',
+      ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-ac', '1', '-c:a', 'aac', srcMono],
+      { stdio: 'pipe' }
+    );
+    execFileSync(
+      'ffmpeg',
+      ['-hide_banner', '-loglevel', 'error', '-y', '-t', '2', '-i', srcMono, '-vn', '-af', voiceFilterChain(2), '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', voiceWav],
+      { stdio: 'pipe' }
+    );
+    execFileSync(
+      'ffmpeg',
+      ['-hide_banner', '-loglevel', 'error', '-y', '-t', '2', '-i', 'public/audio/music/upbeat.mp3', '-vn', '-af', musicFilterChain(2), '-c:a', 'pcm_s16le', '-ar', '48000', '-ac', '2', musicWav],
+      { stdio: 'pipe' }
+    );
+    execFileSync(
+      'ffmpeg',
+      [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-i', voiceWav,
+        '-i', musicWav,
+        '-i', 'public/audio/sfx/impact-boom.mp3',
+        '-i', 'public/audio/sfx/riser.mp3',
+        '-filter_complex', buildClipAudioGraph({ durationSec: 2, musicIndex: 1, impactIndex: 2, whooshIndex: 3 }),
+        '-map', '[mix]', '-c:a', 'pcm_f32le', '-ar', '48000', '-ac', '2', mixWav,
+      ],
+      { stdio: 'pipe' }
+    );
+
+    const voiceLufs = await measureLufs(voiceWav);
+    const musicLufs = await measureLufs(musicWav);
+    assert.ok(voiceLufs < -5 && voiceLufs > -25, `voiceLufs inattendu: ${voiceLufs}`);
+    assert.ok(musicLufs < -25 && musicLufs > -42, `musicLufs inattendu: ${musicLufs}`);
+    assert.ok(voiceLufs - musicLufs >= 12, `écart voix/musique trop faible: ${voiceLufs - musicLufs}`);
+    assert.ok(fs.statSync(mixWav).size > 10_000);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

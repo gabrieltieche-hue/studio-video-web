@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   PROJECTS_DIR,
+  TAKES_DIR,
   deleteProject,
   getAllProjects,
   getProject,
@@ -29,7 +30,7 @@ import {
 import { triggerAutoSyncInBackground } from './syncManager';
 import type { LookId } from '../data/shortSpec';
 import type { BatchBeatSpec } from '../types/batch';
-import { saveUploadedVideo } from './ffmpegEngine';
+import { finalizeUploadedVideoFile, saveUploadedVideo } from './ffmpegEngine';
 import {
   buildFeedbackPromptMarkdown,
   type FeedbackItem,
@@ -91,6 +92,94 @@ export function createStudioRouter(): express.Router {
       }
     }
   );
+
+  router.post('/api/studio/videos/upload/init', (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { name?: unknown; size?: unknown };
+      const original = String(body.name || `take-${Date.now()}.mp4`);
+      if (!/\.(mp4|mov|webm)$/i.test(original)) {
+        res.status(400).json({ error: 'Extension invalide. Formats acceptés : MP4, MOV et WebM.' });
+        return;
+      }
+      const size = Number(body.size || 0);
+      const maxBytes = Number(process.env.MAX_VIDEO_UPLOAD_BYTES) || 500 * 1024 * 1024;
+      if (size > maxBytes) {
+        res.status(400).json({ error: `Fichier trop volumineux (limite ${Math.round(maxBytes / 1024 / 1024)} Mo).` });
+        return;
+      }
+      fs.mkdirSync(TAKES_DIR, { recursive: true });
+      const uploadId = `take-up-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      fs.writeFileSync(path.join(TAKES_DIR, `${uploadId}.part`), Buffer.alloc(0));
+      fs.writeFileSync(
+        path.join(TAKES_DIR, `${uploadId}.upload.json`),
+        JSON.stringify({ original }, null, 2),
+        'utf-8'
+      );
+      res.json({ uploadId });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erreur init import vidéo' });
+    }
+  });
+
+  router.post(
+    '/api/studio/videos/upload/chunk',
+    express.raw({ type: ['application/octet-stream', 'video/*'], limit: '25mb' }),
+    (req: Request, res: Response) => {
+      try {
+        const uploadId = String(req.query.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        const offset = Number(req.query.offset ?? 0);
+        const buffer = req.body;
+        if (!uploadId || !Number.isFinite(offset) || offset < 0) {
+          res.status(400).json({ error: 'Identifiant ou offset invalide.' });
+          return;
+        }
+        if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+          res.status(400).json({ error: 'Fragment vidéo vide.' });
+          return;
+        }
+        const sessionPath = path.join(TAKES_DIR, `${uploadId}.upload.json`);
+        const partPath = path.join(TAKES_DIR, `${uploadId}.part`);
+        if (!fs.existsSync(sessionPath) || !fs.existsSync(partPath)) {
+          res.status(404).json({ error: 'Session d’import introuvable.' });
+          return;
+        }
+        const fd = fs.openSync(partPath, 'r+');
+        try {
+          fs.writeSync(fd, buffer, 0, buffer.length, offset);
+        } finally {
+          fs.closeSync(fd);
+        }
+        res.json({ receivedBytes: offset + buffer.length });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Erreur fragment vidéo' });
+      }
+    }
+  );
+
+  router.post('/api/studio/videos/upload/complete', (req: Request, res: Response) => {
+    const body = (req.body || {}) as { uploadId?: unknown };
+    const uploadId = String(body.uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!uploadId) {
+      res.status(400).json({ error: 'Identifiant d’import manquant.' });
+      return;
+    }
+    const sessionPath = path.join(TAKES_DIR, `${uploadId}.upload.json`);
+    const partPath = path.join(TAKES_DIR, `${uploadId}.part`);
+    try {
+      if (!fs.existsSync(sessionPath) || !fs.existsSync(partPath)) {
+        res.status(404).json({ error: 'Session d’import introuvable.' });
+        return;
+      }
+      const meta = JSON.parse(fs.readFileSync(sessionPath, 'utf-8')) as { original?: string };
+      fs.rmSync(sessionPath, { force: true });
+      const video = finalizeUploadedVideoFile(meta.original || `take-${Date.now()}.mp4`, partPath);
+      res.json({ success: true, video });
+    } catch (err) {
+      fs.rmSync(partPath, { force: true });
+      fs.rmSync(sessionPath, { force: true });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erreur finalisation vidéo' });
+    }
+  });
 
   router.get('/api/studio/workspace', (_req: Request, res: Response) => {
     const state = getWorkspaceState();
